@@ -158,6 +158,44 @@
                 echo "blood-lint-config-tests: OK" > "$out"
               '';
 
+          blood-cc-tests =
+            pkgs.runCommand "blood-cc-tests"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+              }
+              ''
+                python3 ${./tests/blood-cc-tests.py} ${pkgSet.blood}/bin/blood-cc
+                echo "blood-cc-tests: OK" > "$out"
+              '';
+
+          blood-gate-negative-tests =
+            pkgs.runCommand "blood-gate-negative-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.util-linux
+                ];
+              }
+              ''
+                gate_path="${
+                  lib.makeBinPath [
+                    pkgSet.blood
+                    pkgSet.blood-gate
+                    pkgs.llvmPackages.clang
+                    pkgs.llvmPackages.lld
+                    pkgs.coreutils
+                    pkgs.python3
+                  ]
+                }"
+                python3 ${./tests/blood-gate-negative-tests.py} \
+                  ${pkgSet.blood-gate}/bin/blood-gate \
+                  ${pkgs.glibc} \
+                  ${pkgs.stdenv.shell} \
+                  ${pkgs.coreutils}/bin/env \
+                  "$gate_path"
+                echo "blood-gate-negative-tests: OK" > "$out"
+              '';
+
           blood-check-tests = bloodCheck;
         }
       );

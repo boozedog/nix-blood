@@ -223,7 +223,7 @@ stdenv.mkDerivation {
       fi
     fi
 
-    # Insert before `--`: anything after it is an input file to clang.
+    # Insert before '--': anything after it is an input file to clang.
     linkargs=()
     saw_ddash=0
     for arg in "\''${args[@]}"; do
