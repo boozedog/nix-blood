@@ -4,6 +4,17 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Optional git ref to check out
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -16,6 +27,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: DeterminateSystems/nix-installer-action@v23
       - name: Allow unprivileged user namespaces
         run: |

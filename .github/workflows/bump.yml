@@ -1,0 +1,244 @@
+name: Bump Blood
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Target anomalyco/blood version X.Y.Z (leave blank for newest release older than 2 days)
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: bump-blood
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      changed: ${{ steps.pr.outputs.changed }}
+      branch: ${{ steps.check.outputs.branch }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check for update
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          current="$(sed -nE 's/^[[:space:]]*version = "([^"]+)";/\1/p' pkgs/blood/default.nix | head -n 1)"
+          [[ -n "$current" ]] || { echo "could not read current version from pkgs/blood/default.nix" >&2; exit 1; }
+          echo "current version: v${current}"
+
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            target="${INPUT_VERSION#v}"
+            if [[ ! "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "invalid version: '$INPUT_VERSION' (expected X.Y.Z)" >&2
+              exit 1
+            fi
+            echo "target version from workflow input: v${target}"
+          else
+            cutoff_epoch=$(($(date -u +%s) - 2 * 86400))
+            target="$(
+              gh api --paginate "repos/anomalyco/blood/releases?per_page=100" |
+                jq -s -r --argjson cutoff "$cutoff_epoch" '
+                  add
+                  | map(select(
+                    .draft == false
+                    and .prerelease == false
+                    and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                    and ((.published_at | fromdateiso8601) <= $cutoff)
+                  ))
+                  | sort_by(.published_at)
+                  | last
+                  | .tag_name // empty
+                ' | sed -E 's/^v//'
+            )"
+            if [[ -z "$target" ]]; then
+              echo "no anomalyco/blood release older than 2 days found"
+              printf 'should_bump=false\n' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "target version from releases: v${target}"
+          fi
+
+          if [[ "$target" == "$current" ]]; then
+            echo "already at v${current}; nothing to do"
+            printf 'should_bump=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          branch="bump/blood-v${target}"
+          if git ls-remote --exit-code --heads origin "refs/heads/${branch}" >/dev/null 2>&1; then
+            echo "remote branch ${branch} already exists (existing branch/PR); skipping"
+            printf 'should_bump=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          printf 'should_bump=true\nversion=%s\nbranch=%s\n' "$target" "$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Install Nix
+        if: steps.check.outputs.should_bump == 'true'
+        uses: DeterminateSystems/nix-installer-action@v23
+
+      - name: Run bump.sh
+        if: steps.check.outputs.should_bump == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ steps.check.outputs.version }}
+        run: ./scripts/bump.sh --version "$TARGET_VERSION"
+
+      - name: Create verified commit and open PR
+        id: pr
+        if: steps.check.outputs.should_bump == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ steps.check.outputs.version }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if git diff --quiet pkgs/blood/default.nix pkgs/blood/source.nix; then
+            echo "bump.sh made no changes to pkgs/blood/default.nix or pkgs/blood/source.nix"
+            printf 'changed=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          unexpected="$(git status --porcelain --untracked-files=all | awk '
+            {
+              path = substr($0, 4)
+              if (path != "pkgs/blood/default.nix" && path != "pkgs/blood/source.nix") {
+                print $0
+              }
+            }
+          ')"
+          if [[ -n "$unexpected" ]]; then
+            echo "refusing bump PR: unexpected working tree changes:" >&2
+            printf '%s\n' "$unexpected" >&2
+            exit 1
+          fi
+
+          if ! git diff --quiet -- .github/; then
+            echo "refusing bump PR: .github/ was modified" >&2
+            exit 1
+          fi
+
+          HEAD_OID="$(git rev-parse HEAD)"
+          export HEAD_OID
+
+          gh api -X POST "repos/${REPO}/git/refs" \
+            -f ref="refs/heads/${BRANCH}" \
+            -f sha="${HEAD_OID}"
+
+          python3 - <<'PY' | gh api graphql --input -
+          import base64
+          import json
+          import os
+          import sys
+
+
+          ALLOWED_PATHS = ("pkgs/blood/default.nix", "pkgs/blood/source.nix")
+
+
+          def encoded(path):
+              with open(path, "rb") as handle:
+                  return base64.b64encode(handle.read()).decode("ascii")
+
+
+          version = os.environ["TARGET_VERSION"]
+          branch = os.environ["BRANCH"]
+          repository = os.environ["REPO"]
+          head = os.environ["HEAD_OID"]
+
+          payload = {
+              "query": """
+                mutation($input: CreateCommitOnBranchInput!) {
+                  createCommitOnBranch(input: $input) {
+                    commit {
+                      oid
+                      url
+                    }
+                  }
+                }
+              """,
+              "variables": {
+                  "input": {
+                      "branch": {
+                          "repositoryNameWithOwner": repository,
+                          "branchName": branch,
+                      },
+                      "expectedHeadOid": head,
+                      "message": {
+                          "headline": f"chore(blood): bump to v{version}",
+                          "body": (
+                              "Update pkgs/blood/default.nix and pkgs/blood/source.nix via scripts/bump.sh.\n\n"
+                              f"Release: https://github.com/anomalyco/blood/releases/tag/v{version}"
+                          ),
+                      },
+                      "fileChanges": {
+                          "additions": [
+                              {
+                                  "path": path,
+                                  "contents": encoded(path),
+                              }
+                              for path in ALLOWED_PATHS
+                          ],
+                          "deletions": [],
+                      },
+                  }
+              },
+          }
+
+          sys.stdout.write(json.dumps(payload))
+          PY
+
+          body="$(cat <<EOF
+          Automated Blood update to v${TARGET_VERSION}.
+
+          Release: https://github.com/anomalyco/blood/releases/tag/v${TARGET_VERSION}
+          Workflow run: ${RUN_URL}
+
+          Updated files: \`pkgs/blood/default.nix\` and \`pkgs/blood/source.nix\`.
+
+          The \`verify\` job in this workflow run checks the bump on both \`x86_64-linux\` and \`aarch64-linux\`.
+
+          Merging is manual: this workflow does not approve or auto-merge the PR.
+
+          To trigger a \`pull_request\` check directly on the PR tab, run the \`CI\` workflow via \`workflow_dispatch\` on this branch, or close and reopen the PR.
+          EOF
+          )"
+
+          gh pr create \
+            --base master \
+            --head "${BRANCH}" \
+            --title "chore(blood): bump to v${TARGET_VERSION}" \
+            --body "$body"
+
+          printf 'changed=true\n' >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: bump
+    if: needs.bump.outputs.changed == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.bump.outputs.branch }}
