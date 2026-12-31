@@ -1,0 +1,10 @@
+/// Minimal Blood fixture used by the gate check tests.
+namespace fixture
+
+pub fn add(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+pub fn main() -> u8 {
+    if add(1u64, 1u64) == 2u64 { 0u8 } else { 1u8 }
+}

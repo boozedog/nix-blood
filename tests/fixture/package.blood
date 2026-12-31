@@ -1,0 +1,7 @@
+/// Minimal fixture package for gate check tests.
+Package {
+  name: "fixture"
+  version: "0.1.0"
+  entry: "fixture.main"
+  ffi: Ffi {}
+}
