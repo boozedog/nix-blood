@@ -21,6 +21,7 @@ writeTextFile {
     "#!${lib.getExe python3} -I\n"
     + builtins.readFile ./blood/config-check.py
     + ''
+      import re
       import subprocess
       import tempfile
 
@@ -33,19 +34,241 @@ writeTextFile {
       Strict Blood gate for first-party packages. No escape hatches exist.
 
       Modes:
-        (default)        Validate blood-lint.json, then run blood check,
-                         blood lint --dead --json, and blood test for each
-                         package/workspace root under PATH (default: .).
+        (default)        Validate blood-lint.json, then run blood check and
+                         blood test on ".", and blood lint --dead --json on
+                         first-party targets only (skipping .blood/pkgs/*)
+                         for each package/workspace root under PATH (default: .).
         --check-config   Validate blood-lint.json only; never invokes blood.
-        --fix            Validate config, run blood lint --fix, then run the
-                         full gate unconditionally.
+        --fix            Validate config, run blood lint --fix on first-party
+                         targets only, then run the full gate unconditionally.
         -h, --help       Show this help.
+
+      Targeting a member directory inside a workspace widens execution to the
+      ancestor workspace root so --dead sees shared library members.
 
       blood-lint.json must be a regular UTF-8 JSON file, never a symlink, with
       exactly {"lexicon": true}. A valid file is required at every package.blood
       and workspace.blood root in scope. Exit status: 0 clean, 1 gate failure,
       2 usage/config error.
       """)
+
+
+      def has_blood_files(directory):
+          for base, dirs, files in os.walk(directory):
+              dirs[:] = [
+                  name
+                  for name in dirs
+                  if not name.startswith(".")
+                  and name not in EXCLUDED_DIRS
+                  and not os.path.islink(os.path.join(base, name))
+              ]
+              for name in files:
+                  if not name.endswith(".blood") or name in RESERVED:
+                      continue
+                  path = os.path.join(base, name)
+                  if os.path.islink(path):
+                      continue
+                  if os.path.isfile(path):
+                      return True
+          return False
+
+
+      def strip_line_comments(text):
+          out = []
+          in_string = False
+          escaped = False
+          i = 0
+          while i < len(text):
+              ch = text[i]
+              if in_string:
+                  out.append(ch)
+                  if escaped:
+                      escaped = False
+                  elif ch == "\\":
+                      escaped = True
+                  elif ch == '"':
+                      in_string = False
+                  i += 1
+                  continue
+              if ch == '"':
+                  in_string = True
+                  out.append(ch)
+                  i += 1
+                  continue
+              if ch == "/" and i + 1 < len(text) and text[i + 1] == "/":
+                  while i < len(text) and text[i] != "\n":
+                      i += 1
+                  continue
+              out.append(ch)
+              i += 1
+          return "".join(out)
+
+
+      def normalize_member_pattern(member):
+          member = member.strip()
+          if not member:
+              return ""
+          while member.startswith("./"):
+              member = member[2:]
+          while member.endswith("/"):
+              member = member[:-1]
+          if member in ("", "."):
+              return "."
+          return member
+
+
+      def workspace_members(root_abs):
+          path = os.path.join(root_abs, "workspace.blood")
+          try:
+              with open(path, "r", encoding="utf-8") as handle:
+                  text = handle.read()
+          except (OSError, UnicodeError):
+              return []
+          text = strip_line_comments(text)
+          members = []
+          for block in re.finditer(
+              r"\bmembers\s*:\s*\[(.*?)\]", text, re.DOTALL
+          ):
+              for match in re.finditer(
+                  r'"((?:\\.|[^"\\])*)"', block.group(1)
+              ):
+                  raw = match.group(1)
+                  raw = raw.replace('\\"', '"').replace("\\\\", "\\")
+                  member = normalize_member_pattern(raw)
+                  if member:
+                      members.append(member)
+          return members
+
+
+      def member_pattern_matches(pattern, rel):
+          if "*" not in pattern:
+              return rel == pattern
+          regex = []
+          i = 0
+          while i < len(pattern):
+              ch = pattern[i]
+              if ch == "*":
+                  if i + 1 < len(pattern) and pattern[i + 1] == "*":
+                      regex.append(".*")
+                      i += 2
+                  else:
+                      regex.append("[^/]*")
+                      i += 1
+              else:
+                  regex.append(re.escape(ch))
+                  i += 1
+          try:
+              return re.fullmatch("".join(regex), rel) is not None
+          except re.error:
+              return False
+
+
+      def collect_dir_targets(directory, boundary_abs_set, prefix, root_abs):
+          targets = []
+          directory_abs = os.path.abspath(directory)
+          try:
+              with os.scandir(directory) as it:
+                  entries = sorted(it, key=lambda entry: entry.name)
+          except OSError:
+              return targets
+          for entry in entries:
+              name = entry.name
+              try:
+                  if (
+                      name.startswith(".")
+                      or name in EXCLUDED_DIRS
+                      or entry.is_symlink()
+                  ):
+                      continue
+                  if directory_abs == root_abs and name == "target":
+                      continue
+                  is_dir = entry.is_dir(follow_symlinks=False)
+                  is_file = entry.is_file(follow_symlinks=False)
+              except OSError:
+                  continue
+              if is_file:
+                  if name.endswith(".blood") and name not in RESERVED:
+                      targets.append(f"{prefix}{name}")
+              elif is_dir:
+                  path_abs = os.path.abspath(entry.path)
+                  if path_abs in boundary_abs_set:
+                      continue
+                  prefix_path = path_abs.rstrip("/") + "/"
+                  if any(m.startswith(prefix_path) for m in boundary_abs_set):
+                      targets.extend(
+                          collect_dir_targets(
+                              entry.path,
+                              boundary_abs_set,
+                              f"{prefix}{name}/",
+                              root_abs,
+                          )
+                      )
+                  elif has_blood_files(entry.path):
+                      targets.append(f"{prefix}{name}/")
+          return targets
+
+
+      def first_party_lint_targets(root, package_roots, workspace_roots):
+          root_abs = os.path.abspath(root)
+          all_roots = {
+              os.path.abspath(p)
+              for p in set(package_roots) | set(workspace_roots)
+          }
+          prefix = root_abs.rstrip("/") + "/"
+          nested_roots = {
+              candidate
+              for candidate in all_roots
+              if candidate != root_abs and candidate.startswith(prefix)
+          }
+          targets = set()
+          if root_abs in workspace_roots:
+              patterns = workspace_members(root_abs)
+              member_abs = set()
+              for pkg in sorted(package_roots):
+                  pkg_abs = os.path.abspath(pkg)
+                  if pkg_abs == root_abs or pkg_abs not in nested_roots:
+                      continue
+                  rel = os.path.relpath(pkg_abs, root_abs).replace(os.sep, "/")
+                  parts = rel.split("/")
+                  if (
+                      any(
+                          part.startswith(".") or part in EXCLUDED_DIRS
+                          for part in parts
+                      )
+                      or (parts and parts[0] == "target")
+                  ):
+                      continue
+                  if not any(
+                      member_pattern_matches(pattern, rel)
+                      for pattern in patterns
+                  ):
+                      continue
+                  if not has_blood_files(pkg_abs):
+                      continue
+                  member_abs.add(pkg_abs)
+              pruned = set()
+              for member in sorted(member_abs):
+                  if any(
+                      member != parent
+                      and member.startswith(parent.rstrip("/") + "/")
+                      for parent in member_abs
+                  ):
+                      continue
+                  pruned.add(member)
+              for member in sorted(pruned):
+                  rel = os.path.relpath(member, root_abs).replace(os.sep, "/")
+                  targets.add(rel + "/")
+              if root_abs in package_roots and "." in patterns:
+                  targets.update(
+                      collect_dir_targets(
+                          root_abs, nested_roots | pruned, "", root_abs
+                      )
+                  )
+          else:
+              targets.update(
+                  collect_dir_targets(root_abs, nested_roots, "", root_abs)
+              )
+          return sorted(targets)
 
 
       def validate_lint_json(path, root):
@@ -144,6 +367,16 @@ writeTextFile {
           if rescan["errors"]:
               return fail_config(rescan["errors"])
 
+          lint_targets = first_party_lint_targets(
+              root, rescan["package_roots"], rescan["workspace_roots"]
+          )
+          if not lint_targets:
+              print(
+                  f"blood-gate: no first-party .blood targets found under {root}",
+                  file=sys.stderr,
+              )
+              return 2
+
           with tempfile.TemporaryDirectory() as tmp:
               lint_json = os.path.join(tmp, "lint.json")
               lint_err = os.path.join(tmp, "lint.err")
@@ -152,7 +385,7 @@ writeTextFile {
               ) as err_handle:
                   rc = run_blood(
                       root,
-                      ["lint", "--dead", "--json", "."],
+                      ["lint", "--dead", "--json", "--", *lint_targets],
                       stdout=out_handle,
                       stderr=err_handle,
                   )
@@ -175,7 +408,7 @@ writeTextFile {
                   )
                   run_blood(
                       root,
-                      ["lint", "--dead", "."],
+                      ["lint", "--dead", "--", *lint_targets],
                       stdout=sys.stderr,
                       stderr=sys.stderr,
                   )
@@ -256,7 +489,18 @@ writeTextFile {
                   rescan = scan_configs([root])
                   if rescan["errors"]:
                       return fail_config(rescan["errors"])
-                  rc = run_blood(root, ["lint", "--fix", "."])
+                  lint_targets = first_party_lint_targets(
+                      root, rescan["package_roots"], rescan["workspace_roots"]
+                  )
+                  if not lint_targets:
+                      print(
+                          f"blood-gate: no first-party .blood targets found under {root}",
+                          file=sys.stderr,
+                      )
+                      return 2
+                  rc = run_blood(
+                      root, ["lint", "--fix", "--", *lint_targets]
+                  )
                   if rc != 0:
                       print(
                           f"blood-gate: blood lint --fix failed for {root}; "

@@ -13,10 +13,12 @@ Supported platforms: `x86_64-linux`, `aarch64-linux`.
 | `packages.<system>.blood-gate` | Strict check/lint/test gate using the sealed std-store |
 | `packages.<system>.blood-lint-config` | Zero-compiler strict `blood-lint.json` validator |
 | `packages.<system>.blood-tools` | `bgrep`, `bfd`, `bdu`, `bjq`, `bawk`, and the `blood-tools` switcher, built from source |
-| `lib.mkBloodCheck` | Build a strict `blood-gate` check derivation for a Blood package |
+| `lib.mkBloodCheck` | Build a strict `blood-gate` check derivation for a Blood package/workspace |
+| `lib.mkBloodPackage` | Build a Blood package binary with offline deps and optional `blood-gate` check |
+| `lib.fetchBloodDeps` | Fixed-output derivation pinning a package's `package.lock` dependencies |
 | `lib.mkPreCommitHook` | `git-hooks.nix`-compatible `blood-lint-config` hook |
 | `lib.bloodSource` / `lib.readVersion` | Matching source pin helper and `package.blood` version reader |
-| `overlays.default` | Adds the packages plus `mkBloodCheck` and `readBloodVersion` |
+| `overlays.default` | Adds the packages plus `mkBloodCheck`, `mkBloodPackage`, `fetchBloodDeps`, and `readBloodVersion` |
 | `checks.<system>.*` | Version, gate config suite, lint-config suite, and end-to-end fixture check |
 
 ## Usage
@@ -51,23 +53,25 @@ nixpkgs.overlays = [ nix-blood.overlays.default ];
 ```
 
 This adds `pkgs.blood`, `pkgs.bloodSource`, `pkgs.blood-gate`,
-`pkgs.blood-lint-config`, `pkgs.blood-tools`, `pkgs.mkBloodCheck` (a
-callPackage-style helper taking `pname`, `src`, ...), and
-`pkgs.readBloodVersion`.
+`pkgs.blood-lint-config`, `pkgs.blood-tools`, `pkgs.mkBloodCheck` and
+`pkgs.mkBloodPackage` (callPackage-style helpers taking `pname`, `src`, ...),
+`pkgs.fetchBloodDeps`, and `pkgs.readBloodVersion`.
 
 ### Strict package check
 
-`lib.mkBloodCheck` returns a derivation that copies only `src` into the build
+`lib.mkBloodCheck` returns a derivation that copies `src` into the build
 sandbox and runs `blood-gate` with the sealed std-store inside a user/mount
 namespace chroot. `gateTools` are appended to the chroot `PATH`; `gateEnv` is
 exported to the gate inside the chroot; `env` is exported only for
-`extraCheck`.
+`extraCheck`. `bloodDeps` (from `lib.fetchBloodDeps`) stages locked offline
+dependencies at `$HOME/.cache/blood/v1/pkgs` before the gate runs.
 
 ```nix
 let
   check = nix-blood.lib.mkBloodCheck { pkgs = pkgs; } {
     pname = "my-app";
     src = ./.;
+    bloodDeps = deps; # optional, from lib.fetchBloodDeps
     gateTools = [ pkgs.coreutils ];
     gateEnv = { MY_FLAG = "1"; };
     extraCheck = ''
@@ -77,6 +81,46 @@ let
 in
 check
 ```
+
+### Building binaries
+
+`lib.mkBloodPackage` builds a Blood entry with the sealed std-store inside the
+same chroot, defaults to `--release --offline`, and can run `blood-gate` first
+with `doGate = true` (`gateTools`/`gateEnv` apply to the gate). `bloodDeps`
+stages locked offline dependencies before gating and building.
+
+```nix
+nix-blood.lib.mkBloodPackage { pkgs = pkgs; } {
+  pname = "my-app";
+  version = "0.1.0";
+  src = ./.;
+  entry = "my_app.main";
+  outBin = "my-app";
+  doGate = true;
+  gateTools = [ pkgs.coreutils ];
+  gateEnv = { MY_FLAG = "1"; };
+}
+```
+
+Multi-member workspaces should gate once at the workspace root so `--dead`
+sees all binary entry points and shared library members are not reported as
+dead: build each binary with `doGate = false` and add a single
+`mkBloodCheck` on the workspace directory.
+
+For locked external dependencies, pin them in a content-addressed derivation:
+
+```nix
+deps = nix-blood.lib.fetchBloodDeps { pkgs = pkgs; } {
+  pname = "my-app";
+  version = "0.1.0";
+  src = ./.;
+  hash = "sha256-..."; # nix build reports the expected hash
+};
+```
+
+`fetchBloodDeps` hashes only `package.blood`, `workspace.blood`, and
+`package.lock`, fetches with the compiler's `blood pkg fetch` into
+`$out/v1/pkgs`, and prunes scratch directories for reproducibility.
 
 ### Pre-commit hook
 
@@ -114,11 +158,17 @@ environment variables or flags that weaken it.
 - A valid `blood-lint.json` is required beside every `package.blood` and
   `workspace.blood` root in scope. Ancestor `workspace.blood` roots are checked;
   `.git`, `.direnv`, `.blood`, and `node_modules` are skipped.
-- Default mode runs `blood check .`, `blood lint --dead --json .` (requiring
-  zero errors, warnings, advice, findings, dead code, and test-only
-  definitions), and `blood test .` for each package/workspace root.
+- Default mode runs `blood check .` and `blood test .` for each
+  package/workspace root, and runs `blood lint --dead --json` on first-party
+  targets only (workspace `members` globs are honored; nested package/workspace
+  manifests, non-member subpackages, root `target/`, and `.blood/pkgs/*` are
+  excluded; requiring zero errors, warnings, advice, findings, dead code, and
+  test-only definitions).
+- Targeting a member directory inside a workspace widens execution to the
+  ancestor workspace root, so `--dead` sees shared library members.
 - `--check-config` validates configs only and never invokes `blood`.
-- `--fix` runs `blood lint --fix` and then the full gate unconditionally.
+- `--fix` runs `blood lint --fix` on first-party targets only and then the
+  full gate unconditionally.
 - The script is an isolated Python executable (`-I`) with no `PYTHONPATH`,
   user-site, or cwd imports. The compiler runs from a scrubbed environment;
   `BLOOD_STD_STORE` is forbidden and `BLOOD_*`, `LD_*`, `PYTHON*`,

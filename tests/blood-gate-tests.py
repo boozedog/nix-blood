@@ -71,6 +71,14 @@ def case(name):
     print(f"ok {passed} - {name}")
 
 
+def load_gate_module():
+    with open(GATE, encoding="utf-8") as handle:
+        source = handle.read()
+    namespace = {"__name__": "blood_gate_module", "__file__": GATE}
+    exec(compile(source, GATE, "exec"), namespace)
+    return namespace
+
+
 with tempfile.TemporaryDirectory() as tmp:
     # Valid package config passes.
     good = os.path.join(tmp, "good")
@@ -251,5 +259,257 @@ with tempfile.TemporaryDirectory() as tmp:
     os.makedirs(empty)
     expect_error("no package", run_gate([empty]), "no package.blood found")
     case("invalid targets and empty tree")
+
+    # Unit tests for first_party_lint_targets against a synthetic tree.
+    gate_module = load_gate_module()
+    first_party_lint_targets = gate_module["first_party_lint_targets"]
+
+    def assert_targets(label, actual, expected):
+        if actual != sorted(expected):
+            raise AssertionError(
+                f"{label}: expected {sorted(expected)!r}, got {actual!r}"
+            )
+        for target in actual:
+            normalized = target.rstrip("/")
+            if normalized == "." or normalized.startswith(".blood"):
+                raise AssertionError(
+                    f"{label}: forbidden target returned: {target!r}"
+                )
+
+    # Standalone package: top-level/subdir files, hidden entries, symlinks,
+    # dash-prefixed file, package cache, package-name-vs-subdir collision.
+    standalone = os.path.join(tmp, "unit-standalone")
+    write(os.path.join(standalone, "package.blood"), 'Package { name: "lib" }\n')
+    write(os.path.join(standalone, "main.blood"), "")
+    write(os.path.join(standalone, "tests", "a.blood"), "")
+    os.makedirs(os.path.join(standalone, "empty_dir"))
+    write(os.path.join(standalone, ".hidden", "x.blood"), "")
+    write(os.path.join(standalone, ".hidden.blood"), "")
+    write(os.path.join(standalone, "-dash.blood"), "")
+    write(os.path.join(standalone, "lib", "ui.blood"), "")
+    write(
+        os.path.join(standalone, ".blood", "pkgs", "a" * 64, "lib.blood"),
+        "",
+    )
+    os.symlink(
+        os.path.join(standalone, "main.blood"),
+        os.path.join(standalone, "link.blood"),
+    )
+    os.symlink(
+        os.path.join(standalone, "tests"),
+        os.path.join(standalone, "linkdir"),
+    )
+    assert_targets(
+        "standalone targets",
+        first_party_lint_targets(standalone, {standalone}, set()),
+        ["-dash.blood", "lib/", "main.blood", "tests/"],
+    )
+    case("first-party targets standalone")
+
+    # Standalone package with nested package.blood and workspace.blood roots.
+    nested = os.path.join(tmp, "unit-nested")
+    write(os.path.join(nested, "package.blood"), 'Package { name: "root" }\n')
+    write(os.path.join(nested, "main.blood"), "")
+    write(os.path.join(nested, "other", "other.blood"), "")
+    write(
+        os.path.join(nested, "nested_pkg", "package.blood"),
+        'Package { name: "nested" }\n',
+    )
+    write(os.path.join(nested, "nested_pkg", "nested.blood"), "")
+    write(
+        os.path.join(nested, "nested_ws", "workspace.blood"),
+        'Workspace { members: ["member"] }\n',
+    )
+    write(
+        os.path.join(nested, "nested_ws", "member", "package.blood"),
+        'Package { name: "member" }\n',
+    )
+    write(os.path.join(nested, "nested_ws", "member", "member.blood"), "")
+    nested_packages = {
+        nested,
+        os.path.join(nested, "nested_pkg"),
+        os.path.join(nested, "nested_ws", "member"),
+    }
+    nested_workspaces = {os.path.join(nested, "nested_ws")}
+    assert_targets(
+        "nested boundaries",
+        first_party_lint_targets(nested, nested_packages, nested_workspaces),
+        ["main.blood", "other/"],
+    )
+    case("first-party targets exclude nested manifests")
+
+    # Standalone package with root target/ directory skipped.
+    target_fixture = os.path.join(tmp, "unit-target")
+    write(
+        os.path.join(target_fixture, "package.blood"),
+        'Package { name: "target_fixture" }\n',
+    )
+    write(os.path.join(target_fixture, "main.blood"), "")
+    write(os.path.join(target_fixture, "target", "foo.blood"), "")
+    write(
+        os.path.join(target_fixture, "target", "package.blood"),
+        'Package { name: "target_nested" }\n',
+    )
+    assert_targets(
+        "root target skipped",
+        first_party_lint_targets(
+            target_fixture,
+            {target_fixture, os.path.join(target_fixture, "target")},
+            set(),
+        ),
+        ["main.blood"],
+    )
+    case("first-party targets skip root target/")
+
+    # Multi-member workspace: member dirs only, trailing slash, never cache.
+    workspace_fixture = os.path.join(tmp, "unit-workspace")
+    write(
+        os.path.join(workspace_fixture, "workspace.blood"),
+        'Workspace { members: ["lib", "app"] }\n',
+    )
+    for member in ("lib", "app"):
+        directory = os.path.join(workspace_fixture, member)
+        write(
+            os.path.join(directory, "package.blood"),
+            f'Package {{ name: "{member}" }}\n',
+        )
+        write(os.path.join(directory, "code.blood"), "")
+    write(os.path.join(workspace_fixture, "root-extra.blood"), "")
+    write(
+        os.path.join(
+            workspace_fixture, ".blood", "pkgs", "b" * 64, "ext.blood"
+        ),
+        "",
+    )
+    assert_targets(
+        "multi-member workspace",
+        first_party_lint_targets(
+            workspace_fixture,
+            {
+                os.path.join(workspace_fixture, "lib"),
+                os.path.join(workspace_fixture, "app"),
+            },
+            {workspace_fixture},
+        ),
+        ["app/", "lib/"],
+    )
+    case("first-party targets multi-member workspace")
+
+    # Workspace with a non-member subpackage containing package.blood.
+    nonmember_fixture = os.path.join(tmp, "unit-nonmember")
+    write(
+        os.path.join(nonmember_fixture, "workspace.blood"),
+        'Workspace { members: ["./app/"] }\n',
+    )
+    for name in ("app", "extra"):
+        directory = os.path.join(nonmember_fixture, name)
+        write(
+            os.path.join(directory, "package.blood"),
+            f'Package {{ name: "{name}" }}\n',
+        )
+        write(os.path.join(directory, "code.blood"), "")
+    assert_targets(
+        "non-member subpackage",
+        first_party_lint_targets(
+            nonmember_fixture,
+            {
+                os.path.join(nonmember_fixture, "app"),
+                os.path.join(nonmember_fixture, "extra"),
+            },
+            {nonmember_fixture},
+        ),
+        ["app/"],
+    )
+    case("first-party targets skip non-member subpackages")
+
+    # Workspace with pkg/* and pkg/** member patterns (comments, normalization).
+    glob_fixture = os.path.join(tmp, "unit-glob")
+    write(
+        os.path.join(glob_fixture, "workspace.blood"),
+        "Workspace {\n"
+        '  // members: ["ignored"]\n'
+        '  members: ["./pkg/*/", "deep/**"] // trailing comment\n'
+        "}\n",
+    )
+    glob_packages = [
+        "pkg/one",
+        "pkg/two",
+        "pkg/one/nested",
+        "deep/a",
+        "deep/a/b",
+        "deep/x/y",
+        "unrelated",
+    ]
+    for rel in glob_packages:
+        directory = os.path.join(glob_fixture, rel)
+        write(
+            os.path.join(directory, "package.blood"),
+            f'Package {{ name: "{rel.replace("/", "_")}" }}\n',
+        )
+        write(os.path.join(directory, "code.blood"), "")
+    assert_targets(
+        "glob member patterns",
+        first_party_lint_targets(
+            glob_fixture,
+            {os.path.join(glob_fixture, rel) for rel in glob_packages},
+            {glob_fixture},
+        ),
+        ["deep/a/", "deep/x/y/", "pkg/one/", "pkg/two/"],
+    )
+    case("first-party targets support member glob patterns")
+
+    # Hybrid workspace.blood + package.blood root.
+    hybrid = os.path.join(tmp, "unit-hybrid")
+    write(
+        os.path.join(hybrid, "workspace.blood"),
+        'Workspace { members: ["lib"] }\n',
+    )
+    write(os.path.join(hybrid, "package.blood"), 'Package { name: "root" }\n')
+    write(os.path.join(hybrid, "root.blood"), "")
+    write(os.path.join(hybrid, "src", "main.blood"), "")
+    for rel in ("lib", "extra"):
+        directory = os.path.join(hybrid, rel)
+        write(
+            os.path.join(directory, "package.blood"),
+            f'Package {{ name: "{rel}" }}\n',
+        )
+        write(os.path.join(directory, "code.blood"), "")
+    write(os.path.join(hybrid, "target", "foo.blood"), "")
+    write(os.path.join(hybrid, "target", "package.blood"), 'Package {}\n')
+    write(os.path.join(hybrid, ".blood", "pkgs", "c" * 64, "ext.blood"), "")
+    hybrid_roots = {
+        hybrid,
+        os.path.join(hybrid, "lib"),
+        os.path.join(hybrid, "extra"),
+        os.path.join(hybrid, "target"),
+    }
+    assert_targets(
+        "hybrid root without dot member",
+        first_party_lint_targets(hybrid, hybrid_roots, {hybrid}),
+        ["lib/"],
+    )
+    write(
+        os.path.join(hybrid, "workspace.blood"),
+        'Workspace { members: [".", "lib"] }\n',
+    )
+    assert_targets(
+        "hybrid root with dot member",
+        first_party_lint_targets(hybrid, hybrid_roots, {hybrid}),
+        ["lib/", "root.blood", "src/"],
+    )
+    case("first-party targets hybrid workspace and package root")
+
+    # Empty target case.
+    empty_fixture = os.path.join(tmp, "unit-empty")
+    write(
+        os.path.join(empty_fixture, "package.blood"),
+        'Package { name: "empty_fixture" }\n',
+    )
+    assert_targets(
+        "empty targets",
+        first_party_lint_targets(empty_fixture, {empty_fixture}, set()),
+        [],
+    )
+    case("first-party targets empty package")
 
 print(f"blood-gate-tests: OK ({passed} cases)")

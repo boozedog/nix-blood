@@ -1,0 +1,6 @@
+/// Unit tests for the shared workspace library.
+namespace ws_lib
+
+test "double doubles a value" {
+    assert double(21u64) == 42u64
+}

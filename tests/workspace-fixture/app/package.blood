@@ -1,0 +1,8 @@
+Package {
+  name: "ws_app"
+  version: "0.1.0"
+  entry: "ws_app.main"
+  deps: [
+    Dep { name: "ws_lib", source: .Path { path: "../lib" } }
+  ]
+}

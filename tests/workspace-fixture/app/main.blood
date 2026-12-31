@@ -1,0 +1,7 @@
+/// Workspace application entry.
+namespace ws_app
+
+/// Entry point.
+pub fn main() -> u8 {
+    if ws_lib.double(21u64) == 42u64 { 0u8 } else { 1u8 }
+}
