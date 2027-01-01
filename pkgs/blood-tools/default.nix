@@ -5,7 +5,7 @@
 # Built from source, not release tarballs: outputs link NixOS glibc and
 # vulkan-loader directly (no nix-ld, no glibc-2.34+ prebuilt floor), one
 # source pin covers every tool, and `apps/*` stays intact for unpublished
-# tools. The source pin (pkgs/blood/source.nix, v0.0.28 tag) pairs with the
+# tools. The source pin (pkgs/blood/source.nix) pairs with the
 # same-version blood compiler in pkgs/blood/default.nix (do not follow the
 # `dev` branch HEAD; it drifts ahead of releases). Like the compiler, this is
 # pre-alpha: tool versions in the tag can still be ahead of the separate
