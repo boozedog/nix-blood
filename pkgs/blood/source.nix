@@ -6,8 +6,8 @@
   fetchFromGitHub,
 }:
 let
-  # v0.0.28 tag commit (anomalyco/blood)
-  rev = "c3b7430d145ebedb7248e0b92a86780d14c8c211";
+  # v0.0.30 tag commit (anomalyco/blood)
+  rev = "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309";
 in
 {
   inherit rev;
@@ -15,6 +15,6 @@ in
     owner = "anomalyco";
     repo = "blood";
     inherit rev;
-    hash = "sha256-zrrGGLIhVESmj6Yd/4zyQJtJrrpoHn4gO2+DwNsaMEE=";
+    hash = "sha256-mNEDNGkjpdnr6GSf2+1aE/WUVuHYuYtnAm8KtZ4uTrk=";
   };
 }
