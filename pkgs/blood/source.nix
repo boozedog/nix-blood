@@ -1,5 +1,5 @@
 # Single source pin for the anomalyco/blood checkout that matches the
-# pkgs/blood compiler release (v0.0.28). Shared by pkgs/blood-tools and any
+# pkgs/blood compiler release. Shared by pkgs/blood-tools and any
 # derivation that needs the matching anomalyco/blood source tree. Move rev +
 # hash together with pkgs/blood/default.nix's version.
 {
