@@ -47,11 +47,11 @@
   fontconfig,
 }:
 let
-  version = "0.0.30";
+  version = "0.0.28";
 
   hashes = {
-    x86_64-linux = "sha256-Y0cJpd89zqC2kirW1IxCbP6SmH8UV8ShPmeKtJFc8as=";
-    aarch64-linux = "sha256-23VckSod5UFSuhy3vrzAz3JmNWQW308p5lDfO66Wo4c=";
+    x86_64-linux = "sha256-ZyL0jsBAcBdZXAU5aCB3EyOFYHcQ8WV+N2aISmSDNls=";
+    aarch64-linux = "sha256-ZXYQ82osCwQUimUfLxMI9Y7zBOEfKZGkt+CtIgfbG84=";
   };
 
   asset =
